@@ -1,4 +1,3 @@
-
 name: Build JN AI Studio APK
 
 on:
@@ -27,47 +26,55 @@ jobs:
           gradle-version: '8.9'
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v4
-        with:
-          cmdline-tools-version: '14742923'
-          accept-android-sdk-licenses: true
-          packages: 'platform-tools'
+        uses: android-actions/setup-android@v3
 
-      - name: Extract Android project
+      - name: Install Android SDK packages
         run: |
+          sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Extract and locate Android project
+        run: |
+          test -f JN_AI_Studio_Android_Starter.zip
           mkdir -p project
-          unzip -o JN_AI_Studio_Android_Starter.zip -d project
-          find project -maxdepth 5 -type f | head -100
+          unzip -q JN_AI_Studio_Android_Starter.zip -d project
+
+          SETTINGS_FILE=$(find project -type f \( -name settings.gradle -o -name settings.gradle.kts \) -print -quit)
+          if [ -z "$SETTINGS_FILE" ]; then
+            echo "ERROR: settings.gradle or settings.gradle.kts was not found in the ZIP."
+            find project -maxdepth 5 -type f | head -100
+            exit 1
+          fi
+
+          PROJECT_DIR=$(dirname "$SETTINGS_FILE")
+          if [ ! -f "$PROJECT_DIR/app/build.gradle" ] && [ ! -f "$PROJECT_DIR/app/build.gradle.kts" ]; then
+            echo "ERROR: app/build.gradle or app/build.gradle.kts was not found."
+            find "$PROJECT_DIR" -maxdepth 4 -type f | head -100
+            exit 1
+          fi
+
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
       - name: Build APK
         run: |
-          cd project
-                   cat >> app/build.gradle <<'EOF'
-
-          android {
-              compileOptions {
-                  sourceCompatibility JavaVersion.VERSION_17
-                  targetCompatibility JavaVersion.VERSION_17
-              }
-          }
-
-          tasks.withType(org.jetbrains.kotlin.gradle.tasks.KotlinCompile).configureEach {
-              kotlinOptions {
-                  jvmTarget = "17"
-              }
-          }
-          EOF 
-          if [ ! -f settings.gradle ] && [ ! -f settings.gradle.kts ]; then
-            echo "ERROR: Gradle settings file not found"
-            find . -maxdepth 5 -type f
-            exit 1
+          cd "$PROJECT_DIR"
+          if [ -f gradlew ]; then
+            chmod +x gradlew
+            ./gradlew --no-daemon clean assembleDebug
+          else
+            gradle --no-daemon clean assembleDebug
           fi
-          gradle --no-daemon assembleDebug
+
+      - name: Collect APK
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/apk"
+          find "$PROJECT_DIR" -type f -name "*.apk" -path "*/build/outputs/apk/debug/*" -exec cp {} "$GITHUB_WORKSPACE/apk/" \;
+          ls -lah "$GITHUB_WORKSPACE/apk"
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: JN-AI-Studio-APK
-          path: project/**/build/outputs/apk/debug/*.apk
+          path: apk/*.apk
           if-no-files-found: error
+          retention-days: 7
           
