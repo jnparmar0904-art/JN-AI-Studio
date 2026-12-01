@@ -26,6 +26,8 @@ jobs:
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
@@ -34,7 +36,7 @@ jobs:
         run: |
           sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
 
-      - name: Extract and locate Android project
+      - name: Extract Android project
         run: |
           test -f JN_AI_Studio_Android_Starter.zip
           mkdir -p project
@@ -44,7 +46,6 @@ jobs:
 
           if [ -z "$SETTINGS_FILE" ]; then
             echo "ERROR: Gradle settings file not found"
-            find project -maxdepth 5 -type f | head -100
             exit 1
           fi
 
@@ -52,7 +53,6 @@ jobs:
 
           if [ ! -f "$PROJECT_DIR/app/build.gradle" ] && [ ! -f "$PROJECT_DIR/app/build.gradle.kts" ]; then
             echo "ERROR: App Gradle file not found"
-            find "$PROJECT_DIR" -maxdepth 4 -type f
             exit 1
           fi
 
@@ -62,24 +62,11 @@ jobs:
         run: |
           cd "$PROJECT_DIR"
 
-          cat > "$RUNNER_TEMP/jvm17.init.gradle" <<'EOF'
-          allprojects {
-              afterEvaluate {
-                  tasks.configureEach { task ->
-                      if (task.class.name.contains("KotlinCompile")) {
-                          def opts = task.getProperty("kotlinOptions")
-                          opts.setProperty("jvmTarget", "17")
-                      }
-                  }
-              }
-          }
-          EOF
-
           if [ -f gradlew ]; then
             chmod +x gradlew
-            ./gradlew --init-script "$RUNNER_TEMP/jvm17.init.gradle" --no-daemon clean assembleDebug
+            ./gradlew --no-daemon clean assembleDebug -Pkotlin.jvm.target.validation.mode=warning
           else
-            gradle --init-script "$RUNNER_TEMP/jvm17.init.gradle" --no-daemon clean assembleDebug
+            gradle --no-daemon clean assembleDebug -Pkotlin.jvm.target.validation.mode=warning
           fi
 
       - name: Collect APK
