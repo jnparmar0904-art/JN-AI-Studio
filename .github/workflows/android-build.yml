@@ -1,3 +1,4 @@
+
 name: Build JN AI Studio APK
 
 on:
@@ -5,6 +6,9 @@ on:
   push:
     branches:
       - main
+
+permissions:
+  contents: read
 
 jobs:
   build:
@@ -22,8 +26,6 @@ jobs:
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.9'
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
@@ -38,17 +40,19 @@ jobs:
           mkdir -p project
           unzip -q JN_AI_Studio_Android_Starter.zip -d project
 
-          SETTINGS_FILE=$(find project -type f \( -name settings.gradle -o -name settings.gradle.kts \) -print -quit)
+          SETTINGS_FILE=$(find project -type f \( -name settings.gradle -o -name settings.gradle.kts \) | head -n 1)
+
           if [ -z "$SETTINGS_FILE" ]; then
-            echo "ERROR: settings.gradle or settings.gradle.kts was not found in the ZIP."
+            echo "ERROR: Gradle settings file not found"
             find project -maxdepth 5 -type f | head -100
             exit 1
           fi
 
           PROJECT_DIR=$(dirname "$SETTINGS_FILE")
+
           if [ ! -f "$PROJECT_DIR/app/build.gradle" ] && [ ! -f "$PROJECT_DIR/app/build.gradle.kts" ]; then
-            echo "ERROR: app/build.gradle or app/build.gradle.kts was not found."
-            find "$PROJECT_DIR" -maxdepth 4 -type f | head -100
+            echo "ERROR: App Gradle file not found"
+            find "$PROJECT_DIR" -maxdepth 4 -type f
             exit 1
           fi
 
@@ -57,24 +61,38 @@ jobs:
       - name: Build APK
         run: |
           cd "$PROJECT_DIR"
+
+          cat > "$RUNNER_TEMP/jvm17.init.gradle" <<'EOF'
+          allprojects {
+              afterEvaluate {
+                  tasks.configureEach { task ->
+                      if (task.class.name.contains("KotlinCompile")) {
+                          def opts = task.getProperty("kotlinOptions")
+                          opts.setProperty("jvmTarget", "17")
+                      }
+                  }
+              }
+          }
+          EOF
+
           if [ -f gradlew ]; then
             chmod +x gradlew
-            ./gradlew --no-daemon clean assembleDebug
+            ./gradlew --init-script "$RUNNER_TEMP/jvm17.init.gradle" --no-daemon clean assembleDebug
           else
-            gradle --no-daemon clean assembleDebug
+            gradle --init-script "$RUNNER_TEMP/jvm17.init.gradle" --no-daemon clean assembleDebug
           fi
 
       - name: Collect APK
         run: |
-          mkdir -p "$GITHUB_WORKSPACE/apk"
-          find "$PROJECT_DIR" -type f -name "*.apk" -path "*/build/outputs/apk/debug/*" -exec cp {} "$GITHUB_WORKSPACE/apk/" \;
-          ls -lah "$GITHUB_WORKSPACE/apk"
+          mkdir -p apk
+          find "$PROJECT_DIR" -type f -path "*/build/outputs/apk/debug/*.apk" -exec cp {} apk/JN-AI-Studio-debug.apk \;
+          test -f apk/JN-AI-Studio-debug.apk
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: JN-AI-Studio-APK
-          path: apk/*.apk
+          path: apk/JN-AI-Studio-debug.apk
           if-no-files-found: error
           retention-days: 7
           
