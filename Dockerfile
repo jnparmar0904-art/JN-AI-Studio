@@ -9,7 +9,7 @@ import zipfile
 with zipfile.ZipFile('/app/starter.zip') as z:
     z.extract('backend/main.py', '/app/backend')
     z.extract('backend/requirements.txt', '/app/backend')
-PY
+PY     z.extract('backend/stickman_animation.py', '/app/backend')
 RUN pip install --no-cache-dir -r /app/backend/backend/requirements.txt
 WORKDIR /app/backend/backend
 ENV PYTHONUNBUFFERED=1
