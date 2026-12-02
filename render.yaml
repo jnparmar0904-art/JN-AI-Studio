@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: jn-ai-studio-backend
+    runtime: docker
+    plan: free
+    region: singapore
+    healthCheckPath: /health
+    envVars:
+      - key: HF_TOKEN
+        sync: false
+      - key: ALLOW_MOTION_FALLBACK
+        value: "true"
