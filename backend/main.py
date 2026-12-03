@@ -1,5 +1,6 @@
 import os
 import uuid
+import base64
 import subprocess
 from pathlib import Path
 from typing import Optional, List
@@ -14,12 +15,23 @@ from pydantic import BaseModel, Field
 MEDIA = Path(os.getenv("MEDIA_DIR", "/tmp/jn-ai-studio-media"))
 MEDIA.mkdir(parents=True, exist_ok=True)
 
+# Cloudflare Workers AI is used for image generation.
+CLOUDFLARE_ACCOUNT_ID = (
+    os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip()
+    or os.getenv("CLOUDFLARE_ACCOUNT", "").strip()
+)
+CLOUDFLARE_API_TOKEN = (
+    os.getenv("CLOUDFLARE_API_TOKEN", "").strip()
+    or os.getenv("CLOUDFLARE_API_KEY", "").strip()
+)
+CF_IMAGE_MODEL = "@cf/black-forest-labs/flux-1-schnell"
+
+# Hugging Face remains optional for video generation only.
 HF_TOKEN = os.getenv("HF_TOKEN", "").strip()
-HF_IMAGE_MODEL = os.getenv("HF_IMAGE_MODEL", "black-forest-labs/FLUX.1-schnell")
 HF_VIDEO_MODEL = os.getenv("HF_VIDEO_MODEL", "").strip()
 HF_ENDPOINT = "https://router.huggingface.co/hf-inference/models/"
 
-app = FastAPI(title="JN AI Studio Generation Backend", version="3.1.1")
+app = FastAPI(title="JN AI Studio Generation Backend", version="3.2.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -63,6 +75,56 @@ def media_url(filename: str) -> str:
     return f"{base}/media/{filename}"
 
 
+async def cloudflare_image_request(prompt: str):
+    if not CLOUDFLARE_ACCOUNT_ID or not CLOUDFLARE_API_TOKEN:
+        raise HTTPException(
+            503,
+            "Cloudflare credentials are missing. Check CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN in Render Environment."
+        )
+
+    if len(prompt) > 2048:
+        raise HTTPException(422, "Cloudflare FLUX prompt must be 2048 characters or fewer.")
+
+    endpoint = (
+        "https://api.cloudflare.com/client/v4/accounts/"
+        + CLOUDFLARE_ACCOUNT_ID
+        + "/ai/run/"
+        + CF_IMAGE_MODEL
+    )
+
+    try:
+        async with httpx.AsyncClient(timeout=300) as client:
+            response = await client.post(
+                endpoint,
+                headers={
+                    "Authorization": f"Bearer {CLOUDFLARE_API_TOKEN}",
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                },
+                json={"prompt": prompt, "steps": 4},
+            )
+    except httpx.HTTPError as exc:
+        raise HTTPException(502, "Could not reach Cloudflare: " + str(exc)[:500])
+
+    if response.status_code >= 400:
+        raise HTTPException(
+            response.status_code,
+            "Cloudflare image error: " + response.text[:1000]
+        )
+
+    try:
+        payload = response.json()
+        image_base64 = payload.get("result", {}).get("image")
+        if not image_base64:
+            detail = payload.get("errors") or payload.get("messages") or payload
+            raise ValueError(str(detail)[:700])
+        image_bytes = base64.b64decode(image_base64)
+    except Exception as exc:
+        raise HTTPException(502, "Could not decode Cloudflare image response: " + str(exc)[:700])
+
+    return image_bytes, "image/jpeg"
+
+
 async def hf_request(model: str, prompt: str):
     async with httpx.AsyncClient(timeout=300) as client:
         response = await client.post(
@@ -77,7 +139,7 @@ async def hf_request(model: str, prompt: str):
 
 @app.get("/")
 def home():
-    return {"name": "JN AI Studio Generation Backend", "status": "healthy", "version": "3.1.1"}
+    return {"name": "JN AI Studio Generation Backend", "status": "healthy", "version": "3.2.0"}
 
 
 @app.get("/health")
@@ -85,9 +147,11 @@ def health():
     ffmpeg_ok = subprocess.run(["ffmpeg", "-version"], capture_output=True).returncode == 0
     return {
         "status": "healthy",
-        "version": "3.1.1",
+        "version": "3.2.0",
+        "cloudflare_configured": bool(CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN),
+        "image_provider": "cloudflare-workers-ai",
+        "image_model": CF_IMAGE_MODEL,
         "hf_token_configured": bool(HF_TOKEN),
-        "image_model": HF_IMAGE_MODEL,
         "video_model_configured": bool(HF_VIDEO_MODEL),
         "ffmpeg": ffmpeg_ok,
     }
@@ -96,15 +160,19 @@ def health():
 @app.post("/image")
 async def generate_image(p: Payload):
     prompt = get_prompt(p)
-    model = p.model or HF_IMAGE_MODEL
-    data, content_type = await hf_request(model, prompt)
+    data, content_type = await cloudflare_image_request(prompt)
     if not content_type.startswith("image/"):
-        raise HTTPException(502, f"Image model returned {content_type}, not an image.")
-    extension = "png" if "png" in content_type else "jpg"
-    filename = f"{uuid.uuid4().hex}.{extension}"
+        raise HTTPException(502, f"Cloudflare returned {content_type}, not an image.")
+    filename = f"{uuid.uuid4().hex}.jpg"
     (MEDIA / filename).write_bytes(data)
     url = media_url(filename)
-    return {"status": "success", "image_url": url, "url": url, "model": model}
+    return {
+        "status": "success",
+        "image_url": url,
+        "url": url,
+        "model": CF_IMAGE_MODEL,
+        "provider": "cloudflare-workers-ai",
+    }
 
 
 @app.post("/stickman-character")
@@ -145,12 +213,14 @@ def make_srt(script: str, duration: int, path: Path):
     if not words:
         raise HTTPException(422, "Script is empty.")
     step = max(0.25, duration / len(words))
+
     def stamp(seconds):
         ms = int(seconds * 1000)
         h, ms = divmod(ms, 3600000)
         m, ms = divmod(ms, 60000)
         s, ms = divmod(ms, 1000)
         return f"{h:02}:{m:02}:{s:02},{ms:03}"
+
     rows = []
     for i, word in enumerate(words):
         start = i * step
@@ -159,7 +229,12 @@ def make_srt(script: str, duration: int, path: Path):
     path.write_text("\n".join(rows), encoding="utf-8")
 
 
-async def render_slideshow(image_urls: List[str], audio_path: Path, duration: int, srt_path: Optional[Path] = None):
+async def render_slideshow(
+    image_urls: List[str],
+    audio_path: Path,
+    duration: int,
+    srt_path: Optional[Path] = None,
+):
     if not image_urls:
         raise HTTPException(422, "Provide at least one image URL.")
     local_images = [await download_https(url, ".jpg") for url in image_urls[:30]]
@@ -180,16 +255,26 @@ async def render_slideshow(image_urls: List[str], audio_path: Path, duration: in
     concat = "".join(f"[v{i}]" for i in range(len(local_images)))
     filters.append(f"{concat}concat=n={len(local_images)}:v=1:a=0,format=yuv420p[v]")
     if srt_path:
-        # Keep subtitle file path simple and local; escape drive/colon characters for FFmpeg.
         srt_arg = str(srt_path).replace("\\", "/").replace(":", r"\:")
-        filters[-1] += f";[v]subtitles='{srt_arg}':force_style='FontName=DejaVu Sans,FontSize=18,Outline=2,Alignment=2'[vo]"
+        filters[-1] += (
+            f";[v]subtitles='{srt_arg}':force_style="
+            "'FontName=DejaVu Sans,FontSize=18,Outline=2,Alignment=2'[vo]"
+        )
         video_map = "[vo]"
     else:
         video_map = "[v]"
-    args += ["-filter_complex", ";".join(filters), "-map", video_map,
-             "-map", f"{audio_index}:a:0", "-t", str(duration),
-             "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
-             "-c:a", "aac", "-shortest", str(out)]
+    args += [
+        "-filter_complex", ";".join(filters),
+        "-map", video_map,
+        "-map", f"{audio_index}:a:0",
+        "-t", str(duration),
+        "-c:v", "libx264",
+        "-preset", "veryfast",
+        "-pix_fmt", "yuv420p",
+        "-c:a", "aac",
+        "-shortest",
+        str(out),
+    ]
     proc = subprocess.run(args, capture_output=True, text=True, timeout=360)
     if proc.returncode:
         raise HTTPException(500, "FFmpeg render failed: " + proc.stderr[-1200:])
@@ -225,9 +310,15 @@ async def faceless_short(p: Payload):
     make_srt(script, duration, srt)
     out = await render_slideshow(urls, audio, duration, srt)
     url = media_url(out.name)
-    return {"status": "success", "video_url": url, "url": url,
-            "audio_url": media_url(audio.name), "captions": "word-by-word approximate timing",
-            "duration": duration, "resolution": "1080x1920"}
+    return {
+        "status": "success",
+        "video_url": url,
+        "url": url,
+        "audio_url": media_url(audio.name),
+        "captions": "word-by-word approximate timing",
+        "duration": duration,
+        "resolution": "1080x1920",
+    }
 
 
 @app.post("/motion-video")
