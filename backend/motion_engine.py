@@ -21,6 +21,7 @@ MOVEMENTS = Literal[
     "thumbs_up"
 ]
 
+
 class AnimationRequest(BaseModel):
     movement: MOVEMENTS = "walk"
     aspect_ratio: Literal["9:16", "16:9", "1:1", "4:5"] = "9:16"
@@ -41,8 +42,6 @@ def draw_limb(draw, a, b, color, width, joint_color=None):
 
 
 def draw_person(draw, cx, ground, scale, t, movement, width, height):
-    # Coordinates are in a simple local, front-facing character space.
-    # y values increase downward on the image.
     def P(x, y):
         return (int(cx + x * scale), int(ground + y * scale))
 
@@ -65,11 +64,11 @@ def draw_person(draw, cx, ground, scale, t, movement, width, height):
 
     if movement in ("walk", "march", "skip"):
         leg_l, leg_r = 25*gait, -25*gait
-        arm_l, arm_r = -22*gait, 22*gait
-        bob = abs(math.sin(cycle*2))*4
+        arm_l, arm_r = -30*gait, 30*gait
+        bob = abs(math.sin(cycle*2))*5
         if movement == "march":
             leg_l, leg_r = 38*gait, -38*gait
-            arm_l, arm_r = -34*gait, 34*gait
+            arm_l, arm_r = -38*gait, 38*gait
         if movement == "skip":
             bob = abs(math.sin(cycle))*12
             leg_l, leg_r = 34*gait, -34*gait
@@ -94,15 +93,16 @@ def draw_person(draw, cx, ground, scale, t, movement, width, height):
         arm_l, arm_r = 45*math.sin(cycle), -45*math.sin(cycle+1.2)
         leg_l, leg_r = 30*math.sin(cycle+1), -30*math.sin(cycle+2)
     elif movement == "clap":
-        arm_pose_l = (P(-26,-110), P(-12,-126), P(-3,-132))
-        arm_pose_r = (P(26,-110), P(12,-126), P(3,-132))
+        clap = 8 * abs(math.sin(cycle*2))
+        arm_pose_l = (P(-26,-110), P(-12+clap,-126), P(-3+clap,-132))
+        arm_pose_r = (P(26,-110), P(12-clap,-126), P(3-clap,-132))
     elif movement == "point":
         arm_pose_r = (P(26,-110), P(48,-126), P(75,-126))
     elif movement == "sit":
         leg_pose_l = (P(-13,-65), P(-37,-36), P(-60,-35))
         leg_pose_r = (P(13,-65), P(37,-36), P(60,-35))
         bob = 2*math.sin(cycle)
-    elif movement == "crouch" or movement == "squat":
+    elif movement in ("crouch", "squat"):
         bob = 24 + 5*math.sin(cycle)
         leg_pose_l = (P(-13,-65+bob), P(-31,-35+bob), P(-43,-5+bob))
         leg_pose_r = (P(13,-65+bob), P(31,-35+bob), P(43,-5+bob))
@@ -112,7 +112,8 @@ def draw_person(draw, cx, ground, scale, t, movement, width, height):
         leg_pose_r = (P(13,-65), P(45,-48-25*abs(math.sin(cycle))), P(72,-42-45*abs(math.sin(cycle))))
         arm_l, arm_r = -22, 22
     elif movement == "punch":
-        arm_pose_r = (P(26,-110), P(52,-124), P(82,-124))
+        punch = 10 * max(0, math.sin(cycle*2))
+        arm_pose_r = (P(26,-110), P(52+punch,-124), P(82+punch,-124))
         arm_pose_l = (P(-26,-110), P(-38,-94), P(-42,-78))
     elif movement == "stretch":
         arm_pose_l = (P(-26,-110), P(-42,-145), P(-34,-180))
@@ -154,20 +155,28 @@ def draw_person(draw, cx, ground, scale, t, movement, width, height):
         arm_pose_r = (P(26,-110), P(42,-130), P(38,-157))
 
     gy = -bob
-    # Slight lean is applied to the torso/head, while limbs retain readable poses.
     torso_top = P(-30, -116 + gy)
     torso_top_r = P(30, -116 + gy)
     torso_bottom_r = P(25 + body_tilt*.12, -58 + gy)
     torso_bottom_l = P(-25 + body_tilt*.12, -58 + gy)
 
-    # Legs and shoes.
+    # Legs: use alternating knee lift and foot travel for a visible walk/run cycle.
     for side, swing, custom in ((-1, leg_l, leg_pose_l), (1, leg_r, leg_pose_r)):
         hip = P(side*13, -66 + gy)
         if custom:
             knee, foot = custom[1], custom[2]
+        elif movement in ("walk", "march", "run", "skip"):
+            phase = cycle + (0 if side == -1 else math.pi)
+            step = math.sin(phase)
+            lift = max(0.0, math.cos(phase))
+            lift_height = 34 if movement == "run" else (25 if movement == "skip" else 20)
+            stride = 42 if movement == "run" else (34 if movement == "skip" else 30)
+            knee = P(side*13 + step*14, -32 - lift*lift_height*0.48 + gy)
+            foot = P(side*13 + step*stride, -4 - lift*lift_height + gy)
         else:
             knee = P(side*13 + swing*.42, -32 + gy)
             foot = P(side*13 + swing, -4 + gy)
+
         draw_limb(draw, hip, knee, ink, max(5, int(13*scale)))
         draw_limb(draw, hip, knee, pants, max(3, int(9*scale)))
         draw_limb(draw, knee, foot, ink, max(5, int(13*scale)))
@@ -179,7 +188,7 @@ def draw_person(draw, cx, ground, scale, t, movement, width, height):
                      (fx-int(10*scale), fy+int(4*scale))]
         draw.polygon(shoe_poly, fill=shoe, outline=ink)
 
-    # Arms: shoulders, elbows, hands.
+    # Arms swing opposite to the legs during walking and running.
     for side, swing, custom in ((-1, arm_l, arm_pose_l), (1, arm_r, arm_pose_r)):
         shoulder = P(side*23, -108 + gy)
         if custom:
@@ -195,30 +204,26 @@ def draw_person(draw, cx, ground, scale, t, movement, width, height):
         rr = max(4, int(7*scale))
         draw.ellipse((hx-rr,hy-rr,hx+rr,hy+rr), fill=skin, outline=ink)
 
-    # Hoodie torso.
     draw.polygon([torso_top, torso_top_r, torso_bottom_r, torso_bottom_l],
                  fill=hoodie, outline=ink)
     draw.line([P(0,-111+gy), P(0,-68+gy)], fill=(32,105,151),
               width=max(1,int(2*scale)))
 
-    # Neck and rounded-square face.
     draw.rectangle([P(-9,-132+gy), P(9,-113+gy)], fill=skin, outline=ink)
-    hx, hy = P(0, -157 + gy)
+    hx, hy = P(head_tilt, -157 + gy)
     face_w, face_h = int(66*scale), int(64*scale)
     face_box = (hx-face_w//2, hy-face_h//2, hx+face_w//2, hy+face_h//2)
     draw.rounded_rectangle(face_box, radius=max(5,int(12*scale)),
                            fill=skin, outline=ink, width=max(2,int(3*scale)))
 
-    # Multiple black curls, not a single loop.
     for dx, dy, radius in [(-27,-184,11),(-16,-195,12),(-3,-199,12),
                            (11,-196,12),(25,-185,11),(-32,-170,9),(31,-170,9)]:
-        x, y = P(dx, dy+gy)
+        x, y = P(dx + head_tilt, dy+gy)
         r = max(3,int(radius*scale))
         draw.ellipse((x-r,y-r,x+r,y+r), fill=hair, outline=ink)
 
-    # Large blue eyes and small pupils.
     for ex in (-13, 13):
-        x, y = P(ex, -160+gy)
+        x, y = P(ex + head_tilt, -160+gy)
         r = max(3,int(6*scale))
         draw.ellipse((x-r,y-r,x+r,y+r), fill="white")
         draw.ellipse((x-int(3*scale),y-int(4*scale),
@@ -226,8 +231,7 @@ def draw_person(draw, cx, ground, scale, t, movement, width, height):
         draw.ellipse((x-int(scale),y-int(2*scale),
                       x+int(scale),y+int(2*scale)), fill=(20,25,35))
 
-    # Friendly half-smile.
-    mx, my = P(0, -143+gy)
+    mx, my = P(head_tilt, -143+gy)
     draw.arc((mx-int(11*scale),my-int(6*scale),
               mx+int(11*scale),my+int(8*scale)),
              10, 165, fill=(150,55,65), width=max(2,int(2*scale)))
@@ -252,7 +256,8 @@ def make_frame(path, width, height, frame, total_frames, fps, movement, backgrou
         image = Image.new("RGB", (width,height), "white")
         draw = ImageDraw.Draw(image)
 
-    t = frame / max(1, fps)
+    # Increase gait cadence slightly so the alternating steps are easy to see.
+    t = (frame / max(1, fps)) * 1.35
     cx = frame_position(frame, total_frames, movement, width)
     scale = min(width/420, height/780)
     ground = height*.72
@@ -262,7 +267,6 @@ def make_frame(path, width, height, frame, total_frames, fps, movement, backgrou
     if movement == "jump":
         ground = height*.76
 
-    # Ground shadow follows horizontal travel and changes on jumps.
     shadow_w = 85*scale
     shadow_y = ground + 5*scale
     draw.ellipse((int(cx-shadow_w), int(shadow_y-5*scale),
