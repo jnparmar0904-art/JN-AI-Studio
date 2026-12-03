@@ -1,136 +1,261 @@
-"""Add-on camera-motion renderer for the existing JN AI Studio backend.
 
-This renders real MP4 camera movement from one or more generated still images.
-It does not synthesize new limb/body poses; that requires a video model or
-multiple separately generated pose frames.
-"""
 import os
+import math
 import uuid
 import subprocess
 from pathlib import Path
-from typing import List, Optional, Literal
+from typing import Literal
 
-import httpx
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
+from PIL import Image, ImageDraw
 
 router = APIRouter()
+
 MEDIA = Path(os.getenv("MEDIA_DIR", "/tmp/jn-ai-studio-media"))
 MEDIA.mkdir(parents=True, exist_ok=True)
 
 
-class CameraMotionRequest(BaseModel):
-    image_url: Optional[str] = None
-    image_urls: List[str] = Field(default_factory=list)
-    audio_url: Optional[str] = None
+class AnimationRequest(BaseModel):
+    movement: Literal["walk", "run", "jump", "wave", "bounce"] = "walk"
     aspect_ratio: Literal["9:16", "16:9", "1:1", "4:5"] = "9:16"
     duration: int = Field(default=5, ge=5, le=10)
-    movement: Literal["zoom_in", "zoom_out", "pan_left", "pan_right", "shake", "gentle"] = "gentle"
+    fps: int = Field(default=24, ge=12, le=30)
+    background: Literal["white", "sky"] = "white"
 
 
-async def _download(url: str, suffix: str) -> Path:
-    if not url.startswith("https://"):
-        raise HTTPException(422, "Media links must start with https://")
-    try:
-        async with httpx.AsyncClient(timeout=120, follow_redirects=True) as client:
-            response = await client.get(url)
-    except httpx.HTTPError as exc:
-        raise HTTPException(502, "Could not download media: " + str(exc)[:300])
-    if response.status_code >= 400:
-        raise HTTPException(400, f"Could not download media: HTTP {response.status_code}")
-    path = MEDIA / f"{uuid.uuid4().hex}{suffix}"
-    path.write_bytes(response.content)
-    return path
+def draw_character(draw, cx, ground, phase, movement, scale):
+    def point(x, y):
+        return (int(cx + x * scale), int(ground + y * scale))
 
+    outline = (35, 39, 57)
+    skin = (255, 218, 190)
+    blue = (48, 137, 190)
+    green = (111, 126, 48)
+    red = (210, 48, 48)
 
-def _movement_filter(movement: str, width: int, height: int, seconds: float) -> str:
-    frames = max(1, int(seconds * 30))
-    if movement == "zoom_in":
-        z = "min(zoom+0.0012,1.12)"
-        x = "iw/2-(iw/zoom/2)"
-        y = "ih/2-(ih/zoom/2)"
-    elif movement == "zoom_out":
-        z = "max(1.0,1.12-on*0.0012)"
-        x = "iw/2-(iw/zoom/2)"
-        y = "ih/2-(ih/zoom/2)"
-    elif movement == "pan_left":
-        z = "1.10"
-        x = "max(0,min(iw-iw/zoom,(iw-iw/zoom)/2+on*0.35))"
-        y = "ih/2-(ih/zoom/2)"
-    elif movement == "pan_right":
-        z = "1.10"
-        x = "max(0,min(iw-iw/zoom,(iw-iw/zoom)/2-on*0.35))"
-        y = "ih/2-(ih/zoom/2)"
-    elif movement == "shake":
-        z = "1.08"
-        x = "iw/2-(iw/zoom/2)+sin(on/3)*8"
-        y = "ih/2-(ih/zoom/2)+cos(on/4)*5"
+    if movement in ("walk", "run"):
+        power = 34 if movement == "run" else 22
+        leg = math.sin(phase) * power
+        arm = math.sin(phase + math.pi) * power
+        bob = abs(math.sin(phase * 2)) * (8 if movement == "run" else 4)
+    elif movement == "jump":
+        leg = math.sin(phase) * 18
+        arm = -35
+        bob = (1 - math.cos(phase)) * 26
+    elif movement == "wave":
+        leg, arm, bob = 0, 0, 0
     else:
-        z = "min(zoom+0.0007,1.07)"
-        x = "iw/2-(iw/zoom/2)"
-        y = "ih/2-(ih/zoom/2)"
-    return (
-        f"scale={width}:{height}:force_original_aspect_ratio=increase,"
-        f"crop={width}:{height},"
-        f"zoompan=z='{z}':x='{x}':y='{y}':d=1:s={width}x{height}:fps=30,"
-        f"trim=duration={seconds:.3f},setpts=PTS-STARTPTS,format=yuv420p"
+        leg = math.sin(phase) * 8
+        arm = math.sin(phase) * 12
+        bob = abs(math.sin(phase)) * 14
+
+    gy = -bob
+
+    # Moving legs and shoes
+    for side in (-1, 1):
+        swing = leg * side
+        hip = point(side * 13, -66 + gy)
+        knee = point(side * 13 + swing * .42, -32 + gy)
+        foot = point(side * 13 + swing, -4 + gy)
+
+        draw.line([hip, knee, foot], fill=outline,
+                  width=max(5, int(13 * scale)), joint="curve")
+        draw.line([hip, knee, foot], fill=green,
+                  width=max(3, int(9 * scale)), joint="curve")
+
+        shoe = [
+            point(side * 13 + swing - 12, -7 + gy),
+            point(side * 13 + swing + 12, -7 + gy),
+            point(side * 13 + swing + 18, 2 + gy),
+            point(side * 13 + swing - 10, 3 + gy)
+        ]
+        draw.polygon(shoe, fill=red, outline=outline)
+
+    # Moving arms
+    for side in (-1, 1):
+        shoulder = point(side * 23, -108 + gy)
+
+        if movement == "wave" and side == 1:
+            elbow = point(35, -125 + gy)
+            hand = point(42, -158 + math.sin(phase * 3) * 7 + gy)
+        else:
+            angle = arm * side
+            elbow = point(side * 31 + angle * .35, -93 + gy)
+            hand = point(side * 39 + angle, -63 + gy)
+
+        draw.line([shoulder, elbow, hand], fill=outline,
+                  width=max(6, int(16 * scale)), joint="curve")
+        draw.line([shoulder, elbow, hand], fill=blue,
+                  width=max(4, int(11 * scale)), joint="curve")
+
+        x, y = hand
+        r = int(7 * scale)
+        draw.ellipse((x-r, y-r, x+r, y+r),
+                     fill=skin, outline=outline)
+
+    # Hoodie body
+    torso = [
+        point(-30, -116 + gy), point(30, -116 + gy),
+        point(39, -65 + gy), point(24, -58 + gy),
+        point(-24, -58 + gy), point(-39, -65 + gy)
+    ]
+    draw.polygon(torso, fill=blue, outline=outline)
+
+    # Neck
+    draw.rectangle(
+        [point(-9, -132 + gy), point(9, -113 + gy)],
+        fill=skin
     )
 
+    # Face
+    x1, y1 = point(-34, -190 + gy)
+    x2, y2 = point(34, -124 + gy)
+    draw.ellipse((x1, y1, x2, y2),
+                 fill=skin, outline=outline,
+                 width=max(2, int(3 * scale)))
 
-@router.post("/camera-motion-video")
-async def camera_motion_video(req: CameraMotionRequest):
-    """Create a 5–10 second MP4 with camera motion from generated stills."""
-    urls = req.image_urls or ([req.image_url] if req.image_url else [])
-    if not urls:
-        raise HTTPException(422, "Provide image_url or image_urls.")
-    if len(urls) > 8:
-        raise HTTPException(422, "Maximum 8 images per camera-motion video.")
-
-    sizes = {"9:16": (1080, 1920), "16:9": (1920, 1080), "1:1": (1080, 1080), "4:5": (1080, 1350)}
-    width, height = sizes[req.aspect_ratio]
-    segment = req.duration / len(urls)
-    local_images = [await _download(url, ".jpg") for url in urls]
-    local_audio = await _download(req.audio_url, ".audio") if req.audio_url else None
-    output = MEDIA / f"jn_camera_motion_{uuid.uuid4().hex}.mp4"
-
-    args = ["ffmpeg", "-y"]
-    for image_path in local_images:
-        args += ["-loop", "1", "-framerate", "30", "-t", f"{segment:.3f}", "-i", str(image_path)]
-    audio_index = len(local_images)
-    if local_audio:
-        args += ["-i", str(local_audio)]
-
-    filters = []
-    for i in range(len(local_images)):
-        filters.append(f"[{i}:v]{_movement_filter(req.movement, width, height, segment)}[v{i}]")
-    concat_inputs = "".join(f"[v{i}]" for i in range(len(local_images)))
-    filters.append(f"{concat_inputs}concat=n={len(local_images)}:v=1:a=0,format=yuv420p[vout]")
-    args += ["-filter_complex", ";".join(filters), "-map", "[vout]"]
-    if local_audio:
-        args += ["-map", f"{audio_index}:a:0", "-c:a", "aac"]
-    else:
-        args += ["-an"]
-    args += [
-        "-t", str(req.duration), "-r", "30", "-c:v", "libx264",
-        "-preset", "veryfast", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(output)
+    # Curly hair
+    curls = [
+        (-29, -180, 13), (-19, -194, 14),
+        (-4, -199, 14), (12, -195, 14),
+        (27, -184, 13), (-34, -164, 10),
+        (34, -164, 10)
     ]
-    try:
-        result = subprocess.run(args, capture_output=True, text=True, timeout=300)
-    except subprocess.TimeoutExpired:
-        raise HTTPException(504, "FFmpeg render timed out. Try fewer images or a shorter video.")
-    if result.returncode != 0 or not output.exists():
-        raise HTTPException(500, "Camera-motion render failed: " + result.stderr[-1200:])
 
-    base = os.getenv("PUBLIC_BASE_URL", "https://jn-ai-studio.onrender.com").rstrip("/")
+    for dx, dy, radius in curls:
+        x, y = point(dx, dy + gy)
+        r = int(radius * scale)
+        draw.ellipse(
+            (x-r, y-r, x+r, y+r),
+            fill=(36, 42, 66), outline=outline
+        )
+
+    # Blue eyes
+    for ex in (-13, 13):
+        x, y = point(ex, -160 + gy)
+        r = int(6 * scale)
+        draw.ellipse((x-r, y-r, x+r, y+r), fill="white")
+        draw.ellipse(
+            (x-int(3*scale), y-int(4*scale),
+             x+int(3*scale), y+int(4*scale)),
+            fill=(32, 116, 164)
+        )
+        draw.ellipse(
+            (x-int(scale), y-int(2*scale),
+             x+int(scale), y+int(2*scale)),
+            fill=(20, 25, 35)
+        )
+
+    # Smile
+    x1, y1 = point(-10, -147 + gy)
+    x2, y2 = point(10, -131 + gy)
+    draw.arc((x1, y1, x2, y2), 15, 165,
+             fill=(150, 55, 65), width=max(2, int(2 * scale)))
+
+
+def make_frame(path, width, height, frame, fps, movement, background):
+    if background == "sky":
+        image = Image.new("RGB", (width, height), (218, 244, 255))
+        draw = ImageDraw.Draw(image)
+        draw.rectangle(
+            (0, int(height * .82), width, height),
+            fill=(226, 239, 207)
+        )
+    else:
+        image = Image.new("RGB", (width, height), "white")
+        draw = ImageDraw.Draw(image)
+
+    phase = 2 * math.pi * frame / (fps * 1.5)
+    scale = min(width / 420, height / 780)
+    cx = width / 2
+    ground = height * .72
+
+    if movement == "jump":
+        ground = height * .76
+
+    # Ground shadow
+    draw.ellipse(
+        (int(cx-85*scale), int(ground-2*scale),
+         int(cx+85*scale), int(ground+12*scale)),
+        fill=(205, 205, 205)
+    )
+
+    draw_character(draw, cx, ground, phase, movement, scale)
+    image.save(path, quality=94)
+
+
+@router.post("/stickman-animation")
+async def stickman_animation(req: AnimationRequest):
+    sizes = {
+        "9:16": (720, 1280),
+        "16:9": (1280, 720),
+        "1:1": (900, 900),
+        "4:5": (864, 1080)
+    }
+
+    width, height = sizes[req.aspect_ratio]
+    job = uuid.uuid4().hex
+    frame_dir = MEDIA / f"frames_{job}"
+    frame_dir.mkdir(parents=True, exist_ok=True)
+
+    output = MEDIA / f"jn_stickman_animation_{job}.mp4"
+    total_frames = req.duration * req.fps
+
+    try:
+        for frame in range(total_frames):
+            frame_path = frame_dir / f"frame_{frame:05d}.jpg"
+            make_frame(
+                frame_path, width, height, frame,
+                req.fps, req.movement, req.background
+            )
+
+        command = [
+            "ffmpeg", "-y",
+            "-framerate", str(req.fps),
+            "-i", str(frame_dir / "frame_%05d.jpg"),
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-pix_fmt", "yuv420p",
+            "-movflags", "+faststart",
+            "-t", str(req.duration),
+            str(output)
+        ]
+
+        result = subprocess.run(
+            command, capture_output=True,
+            text=True, timeout=300
+        )
+
+        if result.returncode != 0 or not output.exists():
+            raise HTTPException(
+                500, "Animation render failed: " + result.stderr[-1000:]
+            )
+
+    except subprocess.TimeoutExpired:
+        raise HTTPException(504, "Animation render timed out.")
+
+    finally:
+        for file in frame_dir.glob("*"):
+            file.unlink(missing_ok=True)
+        frame_dir.rmdir()
+
+    base = os.getenv(
+        "PUBLIC_BASE_URL",
+        "https://jn-ai-studio.onrender.com"
+    ).rstrip("/")
+
     video_url = f"{base}/media/{output.name}"
+
     return {
         "status": "success",
         "video_url": video_url,
         "url": video_url,
         "duration": req.duration,
         "resolution": f"{width}x{height}",
+        "fps": req.fps,
         "movement": req.movement,
-        "audio_included": bool(local_audio),
-        "animation_type": "camera_motion_from_still_images",
-        "note": "Camera movement is rendered. Character limb/body animation requires generated pose frames or a dedicated video model."
+        "animation_type": "procedural_2d_character_animation",
+        "note": "This renders a new cartoon character with moving arms and legs. It does not animate the uploaded image itself."
     }
+    
