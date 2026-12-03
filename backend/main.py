@@ -32,7 +32,7 @@ HF_TOKEN = os.getenv("HF_TOKEN", "").strip()
 HF_VIDEO_MODEL = os.getenv("HF_VIDEO_MODEL", "").strip()
 HF_ENDPOINT = "https://router.huggingface.co/hf-inference/models/"
 
-app = FastAPI(title="JN AI Studio Generation Backend", version="3.3.0")
+app = FastAPI(title="JN AI Studio Generation Backend", version="3.3.1")
 
 app.add_middleware(
     CORSMiddleware,
@@ -44,7 +44,8 @@ app.add_middleware(
 
 app.mount("/media", StaticFiles(directory=str(MEDIA)), name="media")
 
-# Connect the camera-motion video generator.
+# Register the local stickman animation engine.
+# This provides walk, run, jump, wave and bounce without a Video API.
 app.include_router(motion_router)
 
 
@@ -182,7 +183,7 @@ def home():
     return {
         "name": "JN AI Studio Generation Backend",
         "status": "healthy",
-        "version": "3.3.0"
+        "version": "3.3.1"
     }
 
 
@@ -197,7 +198,7 @@ def health():
 
     return {
         "status": "healthy",
-        "version": "3.3.0",
+        "version": "3.3.1",
         "cloudflare_configured": bool(
             CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN
         ),
@@ -206,6 +207,7 @@ def health():
         "hf_token_configured": bool(HF_TOKEN),
         "video_model_configured": bool(HF_VIDEO_MODEL),
         "camera_motion_video": True,
+        "stickman_animation": True,
         "ffmpeg": ffmpeg_ok,
     }
 
@@ -484,17 +486,20 @@ async def faceless_short(p: Payload):
     }
 
 
+# Provider-based AI video routes.
+# Do not register /stickman-animation here:
+# that route belongs to the local motion_engine router above.
 @app.post("/motion-video")
 @app.post("/image-to-video")
 @app.post("/image-to-video-upload")
 @app.post("/text-to-video")
-@app.post("/stickman-animation")
 async def provider_video(p: Payload):
     if not HF_VIDEO_MODEL:
         raise HTTPException(
             503,
-            "Video AI is not connected. Camera-motion video is "
-            "available at /camera-motion-video."
+            "Video AI is not connected. Use /stickman-animation "
+            "for local character animation or /camera-motion-video "
+            "for camera movement."
         )
 
     prompt = get_prompt(p)
