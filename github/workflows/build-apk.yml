@@ -1,0 +1,32 @@
+
+name: Build JN AI Studio APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Extract Android project
+        run: |
+          unzip -q JN_AI_Studio_Starter_Project.zip -d extracted
+
+      - name: Build APK
+        run: gradle -p extracted/JN_AI_Studio_Project assembleDebug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: JN-AI-Studio-debug-apk
+          path: extracted/JN_AI_Studio_Project/app/build/outputs/apk/debug/app-debug.apk
+          
