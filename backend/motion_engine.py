@@ -1,4 +1,3 @@
-
 import os
 import math
 import uuid
@@ -11,251 +10,323 @@ from pydantic import BaseModel, Field
 from PIL import Image, ImageDraw
 
 router = APIRouter()
-
 MEDIA = Path(os.getenv("MEDIA_DIR", "/tmp/jn-ai-studio-media"))
 MEDIA.mkdir(parents=True, exist_ok=True)
 
+MOVEMENTS = Literal[
+    "walk", "run", "jump", "wave", "bounce", "idle", "dance",
+    "clap", "point", "sit", "stand", "crouch", "kick", "punch",
+    "stretch", "nod", "shake_head", "celebrate", "fall", "crawl",
+    "skip", "march", "turn", "spin", "squat", "push", "pull",
+    "thumbs_up"
+]
 
 class AnimationRequest(BaseModel):
-    movement: Literal["walk", "run", "jump", "wave", "bounce"] = "walk"
+    movement: MOVEMENTS = "walk"
     aspect_ratio: Literal["9:16", "16:9", "1:1", "4:5"] = "9:16"
     duration: int = Field(default=5, ge=5, le=10)
     fps: int = Field(default=24, ge=12, le=30)
     background: Literal["white", "sky"] = "white"
 
 
-def draw_character(draw, cx, ground, phase, movement, scale):
-    def point(x, y):
+def clamp(v, lo, hi):
+    return max(lo, min(hi, v))
+
+
+def draw_limb(draw, a, b, color, width, joint_color=None):
+    draw.line([a, b], fill=color, width=width)
+    r = max(2, width // 2)
+    for x, y in (a, b):
+        draw.ellipse((x-r, y-r, x+r, y+r), fill=joint_color or color)
+
+
+def draw_person(draw, cx, ground, scale, t, movement, width, height):
+    # Coordinates are in a simple local, front-facing character space.
+    # y values increase downward on the image.
+    def P(x, y):
         return (int(cx + x * scale), int(ground + y * scale))
 
-    outline = (35, 39, 57)
+    ink = (35, 39, 57)
     skin = (255, 218, 190)
-    blue = (48, 137, 190)
-    green = (111, 126, 48)
-    red = (210, 48, 48)
+    hoodie = (48, 137, 190)
+    pants = (111, 126, 48)
+    shoe = (210, 48, 48)
+    hair = (36, 42, 66)
 
-    if movement in ("walk", "run"):
-        power = 34 if movement == "run" else 22
-        leg = math.sin(phase) * power
-        arm = math.sin(phase + math.pi) * power
-        bob = abs(math.sin(phase * 2)) * (8 if movement == "run" else 4)
+    cycle = 2 * math.pi * t
+    gait = math.sin(cycle)
+    bob = 0.0
+    body_tilt = 0.0
+    arm_l = arm_r = 0.0
+    leg_l = leg_r = 0.0
+    arm_pose_l = arm_pose_r = None
+    leg_pose_l = leg_pose_r = None
+    head_tilt = 0.0
+
+    if movement in ("walk", "march", "skip"):
+        leg_l, leg_r = 25*gait, -25*gait
+        arm_l, arm_r = -22*gait, 22*gait
+        bob = abs(math.sin(cycle*2))*4
+        if movement == "march":
+            leg_l, leg_r = 38*gait, -38*gait
+            arm_l, arm_r = -34*gait, 34*gait
+        if movement == "skip":
+            bob = abs(math.sin(cycle))*12
+            leg_l, leg_r = 34*gait, -34*gait
+    elif movement == "run":
+        leg_l, leg_r = 48*gait, -48*gait
+        arm_l, arm_r = -48*gait, 48*gait
+        bob = abs(math.sin(cycle*2))*10
+        body_tilt = -5
     elif movement == "jump":
-        leg = math.sin(phase) * 18
-        arm = -35
-        bob = (1 - math.cos(phase)) * 26
+        bob = (1 - math.cos(cycle))*22
+        leg_l, leg_r = 18*math.sin(cycle), -18*math.sin(cycle)
+        arm_l = arm_r = -28
+    elif movement == "bounce":
+        bob = abs(math.sin(cycle))*17
+        leg_l, leg_r = 8*gait, -8*gait
+        arm_l, arm_r = 15*gait, -15*gait
     elif movement == "wave":
-        leg, arm, bob = 0, 0, 0
-    else:
-        leg = math.sin(phase) * 8
-        arm = math.sin(phase) * 12
-        bob = abs(math.sin(phase)) * 14
+        arm_pose_r = (P(26, -110), P(38, -145 + 9*math.sin(cycle*2)), P(34, -174 + 9*math.sin(cycle*2)))
+    elif movement == "dance":
+        bob = abs(math.sin(cycle*2))*12
+        body_tilt = 8*math.sin(cycle)
+        arm_l, arm_r = 45*math.sin(cycle), -45*math.sin(cycle+1.2)
+        leg_l, leg_r = 30*math.sin(cycle+1), -30*math.sin(cycle+2)
+    elif movement == "clap":
+        arm_pose_l = (P(-26,-110), P(-12,-126), P(-3,-132))
+        arm_pose_r = (P(26,-110), P(12,-126), P(3,-132))
+    elif movement == "point":
+        arm_pose_r = (P(26,-110), P(48,-126), P(75,-126))
+    elif movement == "sit":
+        leg_pose_l = (P(-13,-65), P(-37,-36), P(-60,-35))
+        leg_pose_r = (P(13,-65), P(37,-36), P(60,-35))
+        bob = 2*math.sin(cycle)
+    elif movement == "crouch" or movement == "squat":
+        bob = 24 + 5*math.sin(cycle)
+        leg_pose_l = (P(-13,-65+bob), P(-31,-35+bob), P(-43,-5+bob))
+        leg_pose_r = (P(13,-65+bob), P(31,-35+bob), P(43,-5+bob))
+        arm_l, arm_r = 22, -22
+    elif movement == "kick":
+        leg_l = 0
+        leg_pose_r = (P(13,-65), P(45,-48-25*abs(math.sin(cycle))), P(72,-42-45*abs(math.sin(cycle))))
+        arm_l, arm_r = -22, 22
+    elif movement == "punch":
+        arm_pose_r = (P(26,-110), P(52,-124), P(82,-124))
+        arm_pose_l = (P(-26,-110), P(-38,-94), P(-42,-78))
+    elif movement == "stretch":
+        arm_pose_l = (P(-26,-110), P(-42,-145), P(-34,-180))
+        arm_pose_r = (P(26,-110), P(42,-145), P(34,-180))
+    elif movement == "nod":
+        head_tilt = 4*math.sin(cycle*2)
+    elif movement == "shake_head":
+        head_tilt = 8*math.sin(cycle*2)
+    elif movement == "celebrate":
+        bob = abs(math.sin(cycle))*9
+        arm_pose_l = (P(-26,-110), P(-42,-145), P(-48,-174))
+        arm_pose_r = (P(26,-110), P(42,-145), P(48,-174))
+        leg_l, leg_r = 20*gait, -20*gait
+    elif movement == "fall":
+        body_tilt = 52 * clamp(t*2, 0, 1)
+        bob = 20
+        arm_l, arm_r = -25, 30
+    elif movement == "crawl":
+        bob = 32
+        body_tilt = 60
+        leg_l, leg_r = 22*gait, -22*gait
+        arm_l, arm_r = 25*gait, -25*gait
+    elif movement == "turn":
+        head_tilt = 3*math.sin(cycle)
+        body_tilt = 10*math.sin(cycle)
+    elif movement == "spin":
+        body_tilt = 18*math.sin(cycle)
+        arm_l, arm_r = 35*math.sin(cycle), -35*math.sin(cycle)
+        leg_l, leg_r = 22*math.sin(cycle+1), -22*math.sin(cycle+1)
+    elif movement == "push":
+        arm_pose_l = (P(-26,-110), P(-45,-103), P(-63,-98))
+        arm_pose_r = (P(26,-110), P(45,-103), P(63,-98))
+        body_tilt = -7
+    elif movement == "pull":
+        arm_pose_l = (P(-26,-110), P(-48,-92), P(-38,-80))
+        arm_pose_r = (P(26,-110), P(48,-92), P(38,-80))
+        body_tilt = 6
+    elif movement == "thumbs_up":
+        arm_pose_r = (P(26,-110), P(42,-130), P(38,-157))
 
     gy = -bob
+    # Slight lean is applied to the torso/head, while limbs retain readable poses.
+    torso_top = P(-30, -116 + gy)
+    torso_top_r = P(30, -116 + gy)
+    torso_bottom_r = P(25 + body_tilt*.12, -58 + gy)
+    torso_bottom_l = P(-25 + body_tilt*.12, -58 + gy)
 
-    # Moving legs and shoes
-    for side in (-1, 1):
-        swing = leg * side
-        hip = point(side * 13, -66 + gy)
-        knee = point(side * 13 + swing * .42, -32 + gy)
-        foot = point(side * 13 + swing, -4 + gy)
-
-        draw.line([hip, knee, foot], fill=outline,
-                  width=max(5, int(13 * scale)), joint="curve")
-        draw.line([hip, knee, foot], fill=green,
-                  width=max(3, int(9 * scale)), joint="curve")
-
-        shoe = [
-            point(side * 13 + swing - 12, -7 + gy),
-            point(side * 13 + swing + 12, -7 + gy),
-            point(side * 13 + swing + 18, 2 + gy),
-            point(side * 13 + swing - 10, 3 + gy)
-        ]
-        draw.polygon(shoe, fill=red, outline=outline)
-
-    # Moving arms
-    for side in (-1, 1):
-        shoulder = point(side * 23, -108 + gy)
-
-        if movement == "wave" and side == 1:
-            elbow = point(35, -125 + gy)
-            hand = point(42, -158 + math.sin(phase * 3) * 7 + gy)
+    # Legs and shoes.
+    for side, swing, custom in ((-1, leg_l, leg_pose_l), (1, leg_r, leg_pose_r)):
+        hip = P(side*13, -66 + gy)
+        if custom:
+            knee, foot = custom[1], custom[2]
         else:
-            angle = arm * side
-            elbow = point(side * 31 + angle * .35, -93 + gy)
-            hand = point(side * 39 + angle, -63 + gy)
+            knee = P(side*13 + swing*.42, -32 + gy)
+            foot = P(side*13 + swing, -4 + gy)
+        draw_limb(draw, hip, knee, ink, max(5, int(13*scale)))
+        draw_limb(draw, hip, knee, pants, max(3, int(9*scale)))
+        draw_limb(draw, knee, foot, ink, max(5, int(13*scale)))
+        draw_limb(draw, knee, foot, pants, max(3, int(9*scale)))
+        fx, fy = foot
+        shoe_poly = [(fx-int(12*scale), fy-int(5*scale)),
+                     (fx+int(12*scale), fy-int(5*scale)),
+                     (fx+int(18*scale), fy+int(3*scale)),
+                     (fx-int(10*scale), fy+int(4*scale))]
+        draw.polygon(shoe_poly, fill=shoe, outline=ink)
 
-        draw.line([shoulder, elbow, hand], fill=outline,
-                  width=max(6, int(16 * scale)), joint="curve")
-        draw.line([shoulder, elbow, hand], fill=blue,
-                  width=max(4, int(11 * scale)), joint="curve")
+    # Arms: shoulders, elbows, hands.
+    for side, swing, custom in ((-1, arm_l, arm_pose_l), (1, arm_r, arm_pose_r)):
+        shoulder = P(side*23, -108 + gy)
+        if custom:
+            shoulder, elbow, hand = custom
+        else:
+            elbow = P(side*31 + swing*.35, -92 + gy)
+            hand = P(side*39 + swing, -63 + gy)
+        draw_limb(draw, shoulder, elbow, ink, max(6, int(15*scale)))
+        draw_limb(draw, shoulder, elbow, hoodie, max(4, int(10*scale)))
+        draw_limb(draw, elbow, hand, ink, max(6, int(15*scale)))
+        draw_limb(draw, elbow, hand, hoodie, max(4, int(10*scale)))
+        hx, hy = hand
+        rr = max(4, int(7*scale))
+        draw.ellipse((hx-rr,hy-rr,hx+rr,hy+rr), fill=skin, outline=ink)
 
-        x, y = hand
-        r = int(7 * scale)
-        draw.ellipse((x-r, y-r, x+r, y+r),
-                     fill=skin, outline=outline)
+    # Hoodie torso.
+    draw.polygon([torso_top, torso_top_r, torso_bottom_r, torso_bottom_l],
+                 fill=hoodie, outline=ink)
+    draw.line([P(0,-111+gy), P(0,-68+gy)], fill=(32,105,151),
+              width=max(1,int(2*scale)))
 
-    # Hoodie body
-    torso = [
-        point(-30, -116 + gy), point(30, -116 + gy),
-        point(39, -65 + gy), point(24, -58 + gy),
-        point(-24, -58 + gy), point(-39, -65 + gy)
-    ]
-    draw.polygon(torso, fill=blue, outline=outline)
+    # Neck and rounded-square face.
+    draw.rectangle([P(-9,-132+gy), P(9,-113+gy)], fill=skin, outline=ink)
+    hx, hy = P(0, -157 + gy)
+    face_w, face_h = int(66*scale), int(64*scale)
+    face_box = (hx-face_w//2, hy-face_h//2, hx+face_w//2, hy+face_h//2)
+    draw.rounded_rectangle(face_box, radius=max(5,int(12*scale)),
+                           fill=skin, outline=ink, width=max(2,int(3*scale)))
 
-    # Neck
-    draw.rectangle(
-        [point(-9, -132 + gy), point(9, -113 + gy)],
-        fill=skin
-    )
+    # Multiple black curls, not a single loop.
+    for dx, dy, radius in [(-27,-184,11),(-16,-195,12),(-3,-199,12),
+                           (11,-196,12),(25,-185,11),(-32,-170,9),(31,-170,9)]:
+        x, y = P(dx, dy+gy)
+        r = max(3,int(radius*scale))
+        draw.ellipse((x-r,y-r,x+r,y+r), fill=hair, outline=ink)
 
-    # Face
-    x1, y1 = point(-34, -190 + gy)
-    x2, y2 = point(34, -124 + gy)
-    draw.ellipse((x1, y1, x2, y2),
-                 fill=skin, outline=outline,
-                 width=max(2, int(3 * scale)))
-
-    # Curly hair
-    curls = [
-        (-29, -180, 13), (-19, -194, 14),
-        (-4, -199, 14), (12, -195, 14),
-        (27, -184, 13), (-34, -164, 10),
-        (34, -164, 10)
-    ]
-
-    for dx, dy, radius in curls:
-        x, y = point(dx, dy + gy)
-        r = int(radius * scale)
-        draw.ellipse(
-            (x-r, y-r, x+r, y+r),
-            fill=(36, 42, 66), outline=outline
-        )
-
-    # Blue eyes
+    # Large blue eyes and small pupils.
     for ex in (-13, 13):
-        x, y = point(ex, -160 + gy)
-        r = int(6 * scale)
-        draw.ellipse((x-r, y-r, x+r, y+r), fill="white")
-        draw.ellipse(
-            (x-int(3*scale), y-int(4*scale),
-             x+int(3*scale), y+int(4*scale)),
-            fill=(32, 116, 164)
-        )
-        draw.ellipse(
-            (x-int(scale), y-int(2*scale),
-             x+int(scale), y+int(2*scale)),
-            fill=(20, 25, 35)
-        )
+        x, y = P(ex, -160+gy)
+        r = max(3,int(6*scale))
+        draw.ellipse((x-r,y-r,x+r,y+r), fill="white")
+        draw.ellipse((x-int(3*scale),y-int(4*scale),
+                      x+int(3*scale),y+int(4*scale)), fill=(32,116,164))
+        draw.ellipse((x-int(scale),y-int(2*scale),
+                      x+int(scale),y+int(2*scale)), fill=(20,25,35))
 
-    # Smile
-    x1, y1 = point(-10, -147 + gy)
-    x2, y2 = point(10, -131 + gy)
-    draw.arc((x1, y1, x2, y2), 15, 165,
-             fill=(150, 55, 65), width=max(2, int(2 * scale)))
+    # Friendly half-smile.
+    mx, my = P(0, -143+gy)
+    draw.arc((mx-int(11*scale),my-int(6*scale),
+              mx+int(11*scale),my+int(8*scale)),
+             10, 165, fill=(150,55,65), width=max(2,int(2*scale)))
 
 
-def make_frame(path, width, height, frame, fps, movement, background):
+def frame_position(frame, total_frames, movement, width):
+    p = frame / max(1, total_frames-1)
+    if movement in ("walk", "march", "run", "skip"):
+        margin = 0.18
+        return width * (margin + 0.64*p)
+    if movement == "crawl":
+        return width * (0.18 + 0.60*p)
+    return width * 0.5
+
+
+def make_frame(path, width, height, frame, total_frames, fps, movement, background):
     if background == "sky":
-        image = Image.new("RGB", (width, height), (218, 244, 255))
+        image = Image.new("RGB", (width, height), (218,244,255))
         draw = ImageDraw.Draw(image)
-        draw.rectangle(
-            (0, int(height * .82), width, height),
-            fill=(226, 239, 207)
-        )
+        draw.rectangle((0,int(height*.82),width,height), fill=(226,239,207))
     else:
-        image = Image.new("RGB", (width, height), "white")
+        image = Image.new("RGB", (width,height), "white")
         draw = ImageDraw.Draw(image)
 
-    phase = 2 * math.pi * frame / (fps * 1.5)
-    scale = min(width / 420, height / 780)
-    cx = width / 2
-    ground = height * .72
+    t = frame / max(1, fps)
+    cx = frame_position(frame, total_frames, movement, width)
+    scale = min(width/420, height/780)
+    ground = height*.72
 
+    if movement in ("sit", "crouch", "squat", "crawl"):
+        ground = height*.75
     if movement == "jump":
-        ground = height * .76
+        ground = height*.76
 
-    # Ground shadow
-    draw.ellipse(
-        (int(cx-85*scale), int(ground-2*scale),
-         int(cx+85*scale), int(ground+12*scale)),
-        fill=(205, 205, 205)
-    )
+    # Ground shadow follows horizontal travel and changes on jumps.
+    shadow_w = 85*scale
+    shadow_y = ground + 5*scale
+    draw.ellipse((int(cx-shadow_w), int(shadow_y-5*scale),
+                  int(cx+shadow_w), int(shadow_y+8*scale)),
+                 fill=(210,210,210))
 
-    draw_character(draw, cx, ground, phase, movement, scale)
+    draw_person(draw, cx, ground, scale, t, movement, width, height)
     image.save(path, quality=94)
 
 
 @router.post("/stickman-animation")
 async def stickman_animation(req: AnimationRequest):
     sizes = {
-        "9:16": (720, 1280),
-        "16:9": (1280, 720),
-        "1:1": (900, 900),
-        "4:5": (864, 1080)
+        "9:16": (720,1280),
+        "16:9": (1280,720),
+        "1:1": (900,900),
+        "4:5": (864,1080)
     }
-
     width, height = sizes[req.aspect_ratio]
     job = uuid.uuid4().hex
     frame_dir = MEDIA / f"frames_{job}"
     frame_dir.mkdir(parents=True, exist_ok=True)
-
     output = MEDIA / f"jn_stickman_animation_{job}.mp4"
     total_frames = req.duration * req.fps
 
     try:
         for frame in range(total_frames):
-            frame_path = frame_dir / f"frame_{frame:05d}.jpg"
-            make_frame(
-                frame_path, width, height, frame,
-                req.fps, req.movement, req.background
-            )
+            make_frame(frame_dir / f"frame_{frame:05d}.jpg",
+                       width, height, frame, total_frames, req.fps,
+                       req.movement, req.background)
 
         command = [
-            "ffmpeg", "-y",
-            "-framerate", str(req.fps),
-            "-i", str(frame_dir / "frame_%05d.jpg"),
-            "-c:v", "libx264",
-            "-preset", "veryfast",
-            "-pix_fmt", "yuv420p",
-            "-movflags", "+faststart",
-            "-t", str(req.duration),
-            str(output)
+            "ffmpeg","-y","-framerate",str(req.fps),
+            "-i",str(frame_dir/"frame_%05d.jpg"),
+            "-c:v","libx264","-preset","veryfast",
+            "-pix_fmt","yuv420p","-movflags","+faststart",
+            "-t",str(req.duration),str(output)
         ]
-
-        result = subprocess.run(
-            command, capture_output=True,
-            text=True, timeout=300
-        )
-
+        result = subprocess.run(command, capture_output=True, text=True, timeout=300)
         if result.returncode != 0 or not output.exists():
-            raise HTTPException(
-                500, "Animation render failed: " + result.stderr[-1000:]
-            )
-
+            raise HTTPException(500, "Animation render failed: " + result.stderr[-1200:])
     except subprocess.TimeoutExpired:
         raise HTTPException(504, "Animation render timed out.")
-
     finally:
         for file in frame_dir.glob("*"):
             file.unlink(missing_ok=True)
         frame_dir.rmdir()
 
-    base = os.getenv(
-        "PUBLIC_BASE_URL",
-        "https://jn-ai-studio.onrender.com"
-    ).rstrip("/")
-
+    base = os.getenv("PUBLIC_BASE_URL","https://jn-ai-studio.onrender.com").rstrip("/")
     video_url = f"{base}/media/{output.name}"
-
     return {
-        "status": "success",
-        "video_url": video_url,
-        "url": video_url,
-        "duration": req.duration,
-        "resolution": f"{width}x{height}",
-        "fps": req.fps,
-        "movement": req.movement,
-        "animation_type": "procedural_2d_character_animation",
-        "note": "This renders a new cartoon character with moving arms and legs. It does not animate the uploaded image itself."
+        "status":"success",
+        "video_url":video_url,
+        "url":video_url,
+        "duration":req.duration,
+        "resolution":f"{width}x{height}",
+        "fps":req.fps,
+        "movement":req.movement,
+        "supported_movements":[
+            "walk","run","jump","wave","bounce","idle","dance","clap",
+            "point","sit","stand","crouch","kick","punch","stretch",
+            "nod","shake_head","celebrate","fall","crawl","skip","march",
+            "turn","spin","squat","push","pull","thumbs_up"
+        ],
+        "animation_type":"procedural_2d_stickman_animation",
+        "note":"This creates a new animated JN-style cartoon character. It does not animate an uploaded image."
     }
-    
