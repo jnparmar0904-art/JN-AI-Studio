@@ -4,8 +4,7 @@ name: Build JN AI Studio APK
 on:
   workflow_dispatch:
   push:
-    branches:
-      - main
+    branches: [main]
 
 permissions:
   contents: read
@@ -33,53 +32,26 @@ jobs:
         uses: android-actions/setup-android@v4
 
       - name: Install Android SDK packages
-        run: |
-          sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+        run: sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
 
-      - name: Extract Android project
+      - name: Extract Android project ZIP
         run: |
-          test -f JN_AI_Studio_Android_Starter.zip
+          test -f JN_AI_Studio_Starter_Project.zip
           mkdir -p project
-          unzip -q JN_AI_Studio_Android_Starter.zip -d project
+          unzip -q JN_AI_Studio_Starter_Project.zip -d project
+          test -f project/JN_AI_Studio_Project/settings.gradle
+          test -f project/JN_AI_Studio_Project/app/build.gradle
 
-          SETTINGS_FILE=$(find project -type f \( -name settings.gradle -o -name settings.gradle.kts \) | head -n 1)
-
-          if [ -z "$SETTINGS_FILE" ]; then
-            echo "ERROR: Gradle settings file not found"
-            exit 1
-          fi
-
-          PROJECT_DIR=$(dirname "$SETTINGS_FILE")
-
-          if [ ! -f "$PROJECT_DIR/app/build.gradle" ] && [ ! -f "$PROJECT_DIR/app/build.gradle.kts" ]; then
-            echo "ERROR: App Gradle file not found"
-            exit 1
-          fi
-
-          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-
-      - name: Build APK
+      - name: Build debug APK
         run: |
-          cd "$PROJECT_DIR"
-
-          if [ -f gradlew ]; then
-            chmod +x gradlew
-            ./gradlew --no-daemon clean assembleDebug -Pkotlin.jvm.target.validation.mode=warning
-          else
-            gradle --no-daemon clean assembleDebug -Pkotlin.jvm.target.validation.mode=warning
-          fi
-
-      - name: Collect APK
-        run: |
-          mkdir -p apk
-          find "$PROJECT_DIR" -type f -path "*/build/outputs/apk/debug/*.apk" -exec cp {} apk/JN-AI-Studio-debug.apk \;
-          test -f apk/JN-AI-Studio-debug.apk
+          cd project/JN_AI_Studio_Project
+          gradle --no-daemon clean assembleDebug -Pkotlin.jvm.target.validation.mode=warning
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: JN-AI-Studio-APK
-          path: apk/JN-AI-Studio-debug.apk
+          path: project/JN_AI_Studio_Project/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 7
           
